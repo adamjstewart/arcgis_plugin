@@ -1,11 +1,9 @@
-"""Install TorchGIS toolboxes in the current ArcGIS Pro project.
+import arcpy
+import os
+import io
+import hashlib
+import tempfile
 
-Download the toolboxes from the configured GitHub branch archive.
-"""
-
-# ------------------------- Imports -------------------------
-
-import hashlib, io, os, tempfile, arcpy;
 from pathlib import Path
 from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile
@@ -18,10 +16,56 @@ DEFAULT_RELEASE_URL = (
 )
 
 TOOLBOX_NAMES = (
-    "TorchGIS_Segmentation.pyt",
     "TorchGeo_ArcGISPro.pyt",
+    "TorchGIS_Segmentation.pyt",
 )
 
+# ------------------------- Tool Definitions -------------------------
+
+class Toolbox:
+    def __init__(self):
+        """Set the installer toolbox metadata."""
+        
+        self.label = "TorchGIS Installer"
+        self.alias = "torchgis_installer"
+        self.tools = [InstallOrUpdateTorchGIS]
+
+
+class InstallOrUpdateTorchGIS:
+    def __init__(self):
+        """Set the installer tool metadata."""
+
+        self.label = "Install or Update TorchGIS"
+        self.description = "Install the available TorchGIS toolboxes in this project."
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        """Declare the installer inputs.
+
+        Args:
+            None.
+
+        Returns:
+            list: Empty because the source is configured in this file.
+        """
+        return []
+
+    def execute(self, parameters, messages):
+        """Run the installation and report errors in ArcGIS Pro.
+
+        Args:
+            parameters (list): Empty tool parameter list.
+            messages: ArcGIS Pro geoprocessing message interface.
+
+        Returns:
+            None.
+        """
+        try:
+            install_torchgis(parameters, messages)
+        except (OSError, RuntimeError, ValueError, BadZipFile) as exc:
+            messages.addErrorMessage(str(exc))
+            raise arcpy.ExecuteError from exc
+        
 # ------------------------- Download Toolboxes -------------------------
 
 def read_toolboxes(messages):
@@ -31,7 +75,7 @@ def read_toolboxes(messages):
         messages: ArcGIS Pro geoprocessing message interface.
 
     Returns:
-        dict[str, bytes]: Available toolbox filenames and their source.
+        dict[str, bytes]: Available toolbox filenames and their Python source bytes.
     """
     messages.addMessage(f"Downloading the toolboxes from {DEFAULT_RELEASE_URL}")
     with urlopen(DEFAULT_RELEASE_URL, timeout=60) as resp:
@@ -57,7 +101,7 @@ def read_toolboxes(messages):
             if paths:
                 sources[filename] = archive.read(paths[0])
 
-    if sources:
+    if any(name in sources for name in TOOLBOX_NAMES):
         return sources
 
     expected_names = ", ".join(TOOLBOX_NAMES)
@@ -141,21 +185,23 @@ def install_torchgis(parameters, messages):
 
     installed_toolboxes = []
     for filename, data in sources.items():
-        digest = hashlib.sha256(filename.encode("utf-8") + b"\0" + data).hexdigest()
-        installed = releases / digest[:24]
+        digest = hashlib.sha256(filename.encode("utf-8") + b"\0" + data)
+        installed = releases / digest.hexdigest()[:24]
         toolbox = installed / filename
-        if not installed.exists():
+        # ArcGIS metadata can remain in the version folder after the .pyt is removed.
+        if not toolbox.exists():
+            installed.mkdir(exist_ok=True)
             with tempfile.TemporaryDirectory(dir=releases) as temp_dir:
-                staged = Path(temp_dir) / "release"
-                staged.mkdir()
-                (staged / filename).write_bytes(data)
+                staged = Path(temp_dir) / filename
+                staged.write_bytes(data)
                 try:
-                    staged.rename(installed)
+                    staged.rename(toolbox)
                 except FileExistsError:
+                    # A concurrent installer may have restored the file first.
                     pass
 
         if not toolbox.is_file() or toolbox.read_bytes() != data:
-            raise RuntimeError(f"The installed toolbox is incomplete at {installed}.")
+            raise RuntimeError(f"Missing or incomplete toolbox: {toolbox}")
         installed_toolboxes.append(toolbox)
 
     register_toolboxes(project, installed_toolboxes, releases)
@@ -168,66 +214,3 @@ def install_torchgis(parameters, messages):
 
     messages.addMessage("Open the installed toolboxes in Catalog > Toolboxes.")
     messages.addMessage("Save the project to keep the connection.")
-
-
-# ------------------------- Tool Definitions -------------------------
-
-class Toolbox:
-    """Expose the installer in the ArcGIS Pro Catalog."""
-
-    def __init__(self):
-        """Set the installer toolbox metadata.
-
-        Args:
-            None.
-
-        Returns:
-            None.
-        """
-        self.label = "TorchGIS Installer"
-        self.alias = "torchgis_installer"
-        self.tools = [InstallOrUpdateTorchGIS]
-
-
-class InstallOrUpdateTorchGIS:
-    """Install the configured TorchGIS toolboxes."""
-
-    def __init__(self):
-        """Set the installer tool metadata.
-
-        Args:
-            None.
-
-        Returns:
-            None.
-        """
-        self.label = "Install or Update TorchGIS"
-        self.description = "Install the available TorchGIS toolboxes in this project."
-        self.canRunInBackground = False
-
-    def getParameterInfo(self):
-        """Declare the installer inputs.
-
-        Args:
-            None.
-
-        Returns:
-            list: Empty because the source is configured in this file.
-        """
-        return []
-
-    def execute(self, parameters, messages):
-        """Run the installation and report errors in ArcGIS Pro.
-
-        Args:
-            parameters (list): Empty tool parameter list.
-            messages: ArcGIS Pro geoprocessing message interface.
-
-        Returns:
-            None.
-        """
-        try:
-            install_torchgis(parameters, messages)
-        except (OSError, RuntimeError, ValueError, BadZipFile) as exc:
-            messages.addErrorMessage(str(exc))
-            raise arcpy.ExecuteError from exc
